@@ -13,6 +13,7 @@ import { loadConfig, type PiLabConfig, resolveSafeWorkspacePath, validateSession
 import { PiLabApplication } from "./core/application.js";
 import { pickLocalDirectory, type PickDirectoryResult } from "./core/directory-picker.js";
 import { stateDirectory } from "./core/session-context.js";
+import { saveUploadedFile, UploadError } from "./core/upload.js";
 import { WebSessions } from "./core/web-sessions.js";
 import { loadArtifacts } from "./tools/register_artifact.js";
 import { CURATED_PROVIDERS, saveProviderCredentialNative } from "./tui-auth-extension.js";
@@ -648,58 +649,70 @@ export function createBackendServer(
       if (req.method === "POST" && uploadMatch) {
         const sessionId = validateSessionId(decodeURIComponent(uploadMatch[1]));
         const queryWorkspace = url.searchParams.get("workspaceDir") ?? undefined;
-        const { sessionWorkspace } = resolveSessionDirs(sessionId, queryWorkspace);
-        fs.mkdirSync(sessionWorkspace, { recursive: true });
-
+        const queryConflict = url.searchParams.has("conflict")
+          ? url.searchParams.get("conflict")
+          : undefined;
         const contentType = req.headers["content-type"] ?? "";
-        let filename: string;
-        let fileBuffer: Buffer;
 
         if (contentType.includes("application/json")) {
           const body = await readJsonBody<{
-            filename: string;
-            contentBase64?: string;
-            contentText?: string;
+            filename?: string;
+            contentBase64?: string | null;
+            contentText?: string | null;
             workspaceDir?: string;
+            conflict?: unknown;
           }>(req);
-          if (!body.filename) {
-            sendJson(res, 400, { error: "Missing 'filename' in JSON upload payload." });
+          if (body.filename === undefined || body.filename === null || body.filename === "") {
+            sendJson(res, 400, {
+              error: "Missing 'filename' in JSON upload payload.",
+              code: "INVALID_FILENAME",
+            });
             return;
           }
-          const resolvedDir = body.workspaceDir
-            ? resolveSessionDirs(sessionId, body.workspaceDir).sessionWorkspace
-            : sessionWorkspace;
-          fs.mkdirSync(resolvedDir, { recursive: true });
-          filename = path.basename(body.filename);
-          fileBuffer = body.contentBase64
-            ? Buffer.from(body.contentBase64, "base64")
-            : Buffer.from(body.contentText ?? "", "utf-8");
-          const dstPath = resolveSafeWorkspacePath(resolvedDir, filename);
-          fs.writeFileSync(dstPath, fileBuffer);
+          const resolvedDir = resolveSessionDirs(
+            sessionId,
+            body.workspaceDir ?? queryWorkspace,
+          ).sessionWorkspace;
+          const fileBuffer =
+            body.contentBase64 !== undefined && body.contentBase64 !== null
+              ? Buffer.from(String(body.contentBase64), "base64")
+              : Buffer.from(typeof body.contentText === "string" ? body.contentText : "", "utf-8");
+          const rawConflict =
+            body.conflict !== undefined && body.conflict !== null ? body.conflict : queryConflict;
+          const saved = saveUploadedFile({
+            workspaceDir: resolvedDir,
+            filename: body.filename,
+            buffer: fileBuffer,
+            conflict: rawConflict,
+          });
           sendJson(res, 200, {
             sessionId,
             workspaceDir: resolvedDir,
-            filename,
-            size_bytes: fileBuffer.length,
+            ...saved,
           });
           return;
         }
 
         const queryName = url.searchParams.get("filename");
-        if (!queryName) {
-          sendJson(res, 400, { error: "Missing ?filename= query parameter for raw upload." });
+        const fileBuffer = await readBodyBuffer(req);
+        if (queryName === null || queryName === "") {
+          sendJson(res, 400, {
+            error: "Missing ?filename= query parameter for raw upload.",
+            code: "INVALID_FILENAME",
+          });
           return;
         }
-        filename = path.basename(queryName);
-        fileBuffer = await readBodyBuffer(req);
-
-        const dstPath = resolveSafeWorkspacePath(sessionWorkspace, filename);
-        fs.writeFileSync(dstPath, fileBuffer);
+        const { sessionWorkspace } = resolveSessionDirs(sessionId, queryWorkspace);
+        const saved = saveUploadedFile({
+          workspaceDir: sessionWorkspace,
+          filename: queryName,
+          buffer: fileBuffer,
+          conflict: queryConflict,
+        });
         sendJson(res, 200, {
           sessionId,
           workspaceDir: sessionWorkspace,
-          filename,
-          size_bytes: fileBuffer.length,
+          ...saved,
         });
         return;
       }
@@ -923,6 +936,10 @@ export function createBackendServer(
 
       sendJson(res, 404, { error: `Route not found: ${req.method} ${pathname}` });
     } catch (err) {
+      if (err instanceof UploadError) {
+        sendJson(res, err.statusCode, err.toResponseBody());
+        return;
+      }
       sendJson(res, err instanceof SessionClosingError ? 409 : 500, {
         error: err instanceof Error ? err.message : String(err),
       });

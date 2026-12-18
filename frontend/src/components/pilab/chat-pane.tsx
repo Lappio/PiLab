@@ -2,17 +2,22 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  AlertCircle,
+  AlertTriangle,
   ArrowUp,
   ArrowUpRight,
+  CheckCircle2,
   FileCode2,
   FileSpreadsheet,
   FileText,
   FolderOpen,
   Image as ImageIcon,
+  Loader2,
   PanelLeftOpen,
   PanelRightClose,
   PanelRightOpen,
   Paperclip,
+  RotateCw,
   Square,
   X,
 } from "lucide-react";
@@ -47,6 +52,14 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
+import type { UploadConflictPolicy } from "@/lib/api";
+import {
+  getDisplayAttachmentName,
+  hasBlockingPendingAttachments,
+  isEmptyFileAttachment,
+  isRetryableAttachmentError,
+  type PendingAttachment,
+} from "@/lib/pending-uploads";
 import type {
   BackendHealth,
   GeneratedFileRecord,
@@ -62,13 +75,18 @@ interface ChatPaneProps {
   providersState?: ProvidersStateResponse | null;
   modelsLoading?: boolean;
   isStreaming: boolean;
+  isUploading?: boolean;
   sidebarCollapsed: boolean;
   inspectorOpen: boolean;
-  pendingFiles: File[];
+  pendingFiles: PendingAttachment[];
   draft: string;
   onDraftChange: (value: string) => void;
   onAddFiles: (files: File[]) => void;
-  onRemovePendingFile: (index: number) => void;
+  onRemovePendingFile: (id: string) => void;
+  onRetryPendingFile: (
+    id: string,
+    conflictOverride?: UploadConflictPolicy
+  ) => void;
   onSend: () => void;
   onStop: () => void;
   onExpandSidebar: () => void;
@@ -216,6 +234,7 @@ export function ChatPane({
   providersState,
   modelsLoading,
   isStreaming,
+  isUploading = false,
   sidebarCollapsed,
   inspectorOpen,
   pendingFiles,
@@ -223,6 +242,7 @@ export function ChatPane({
   onDraftChange,
   onAddFiles,
   onRemovePendingFile,
+  onRetryPendingFile,
   onSend,
   onStop,
   onExpandSidebar,
@@ -271,16 +291,24 @@ export function ChatPane({
     }
   }, [greetingSeed]);
 
+  const hasBlockingAttachments = hasBlockingPendingAttachments(pendingFiles);
+  const canSend =
+    !isStreaming &&
+    !isUploading &&
+    session?.deletion !== "pending" &&
+    !hasBlockingAttachments &&
+    (Boolean(draft.trim()) || pendingFiles.length > 0);
+
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
       if (e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
-        if (!isStreaming && (draft.trim() || pendingFiles.length > 0)) {
+        if (canSend) {
           onSend();
         }
       }
     },
-    [draft, isStreaming, onSend, pendingFiles.length]
+    [canSend, onSend]
   );
 
   const handleDrop = useCallback(
@@ -416,9 +444,9 @@ export function ChatPane({
                   <MessageContent className="rounded-2xl border border-border/70 bg-secondary/90 px-4 py-3 text-sm leading-relaxed">
                     {msg.attachments && msg.attachments.length > 0 && (
                       <div className="mb-1.5 flex flex-wrap gap-1.5">
-                        {msg.attachments.map((name) => (
+                        {msg.attachments.map((name, idx) => (
                           <span
-                            key={name}
+                            key={`${name}-${idx}`}
                             className="inline-flex items-center gap-1 rounded-md border border-border bg-background/80 px-2 py-0.5 font-mono text-[11px] text-foreground/85"
                           >
                             <FileSpreadsheet className="size-3 text-brand" />
@@ -510,26 +538,211 @@ export function ChatPane({
           <div className="rounded-2xl border border-input bg-card shadow-sm transition-colors focus-within:border-brand/60">
             {/* Pending file attachments */}
             {pendingFiles.length > 0 && (
-              <div className="flex flex-wrap gap-1.5 px-3 pt-2.5">
-                {pendingFiles.map((file, idx) => (
-                  <span
-                    key={`${file.name}-${idx}`}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-background px-2 py-1 text-xs"
-                  >
-                    <FileSpreadsheet className="size-3.5 text-brand" />
-                    <span className="max-w-[180px] truncate font-mono text-[11px]">
-                      {file.name}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => onRemovePendingFile(idx)}
-                      className="text-muted-foreground hover:text-foreground"
-                      aria-label="移除附件"
+              <div
+                className="flex flex-wrap gap-1.5 px-3 pt-2.5"
+                data-testid="pending-attachments"
+              >
+                {pendingFiles.map((item) => {
+                  const displayName = getDisplayAttachmentName(item);
+                  const isConflict = item.status === "conflict";
+                  const isError = item.status === "error";
+                  const isUploaded = item.status === "uploaded";
+                  const isItemUploading = item.status === "uploading";
+                  const isEmpty = isEmptyFileAttachment(item);
+                  const canRetry = isRetryableAttachmentError(item);
+
+                  if (isConflict || isError) {
+                    return (
+                      <div
+                        key={item.id}
+                        data-testid="pending-attachment-item"
+                        data-status={item.status}
+                        role="alert"
+                        className={cn(
+                          "flex w-full flex-col gap-2 rounded-xl border px-3 py-2 text-xs",
+                          isConflict
+                            ? "border-amber-500/40 bg-amber-500/10 text-foreground"
+                            : "border-destructive/40 bg-destructive/10 text-foreground"
+                        )}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            {isConflict ? (
+                              <AlertTriangle className="size-3.5 shrink-0 text-amber-500" />
+                            ) : (
+                              <AlertCircle className="size-3.5 shrink-0 text-destructive" />
+                            )}
+                            <span
+                              className="truncate font-mono text-[11px] font-medium"
+                              title={item.file.name}
+                            >
+                              {item.file.name}
+                            </span>
+                            <span
+                              data-testid="attachment-status"
+                              className={cn(
+                                "shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium",
+                                isConflict
+                                  ? "bg-amber-500/20 text-amber-700 dark:text-amber-300"
+                                  : "bg-destructive/20 text-destructive"
+                              )}
+                            >
+                              {isConflict
+                                ? "同名冲突"
+                                : isEmpty
+                                  ? "空文件"
+                                  : "上传失败"}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            data-testid="attachment-remove"
+                            onClick={() => onRemovePendingFile(item.id)}
+                            className="shrink-0 text-muted-foreground hover:text-foreground"
+                            aria-label={`移除附件 ${item.file.name}`}
+                          >
+                            <X className="size-3.5" />
+                          </button>
+                        </div>
+
+                        {item.errorMessage && (
+                          <p
+                            className={cn(
+                              "text-[11px] leading-relaxed",
+                              isConflict
+                                ? "text-amber-800 dark:text-amber-200/90"
+                                : "text-destructive"
+                            )}
+                          >
+                            {item.errorMessage}
+                          </p>
+                        )}
+
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {isConflict && (
+                            <>
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                data-testid="attachment-conflict-rename"
+                                disabled={isUploading}
+                                onClick={() =>
+                                  onRetryPendingFile(item.id, "rename")
+                                }
+                                title={
+                                  item.suggestedFilename
+                                    ? `另存为 ${item.suggestedFilename}`
+                                    : "自动重命名并另存为新文件"
+                                }
+                                className="h-6 rounded-md border-amber-500/40 bg-background/90 px-2 text-[11px] hover:bg-background"
+                              >
+                                另存为新文件
+                                {item.suggestedFilename
+                                  ? ` (${item.suggestedFilename})`
+                                  : ""}
+                              </Button>
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="destructive"
+                                data-testid="attachment-conflict-overwrite"
+                                disabled={isUploading}
+                                onClick={() =>
+                                  onRetryPendingFile(item.id, "overwrite")
+                                }
+                                className="h-6 rounded-md px-2 text-[11px]"
+                              >
+                                确认覆盖
+                              </Button>
+                            </>
+                          )}
+                          {canRetry && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              data-testid="attachment-retry"
+                              disabled={isUploading}
+                              onClick={() => onRetryPendingFile(item.id)}
+                              className="h-6 gap-1 rounded-md border-destructive/40 bg-background/90 px-2 text-[11px] hover:bg-background"
+                            >
+                              <RotateCw className="size-3" />
+                              重试
+                            </Button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  }
+
+                  const uploadedLabel =
+                    item.resolution === "renamed" ||
+                    (item.uploadedFilename &&
+                      item.uploadedFilename !== item.file.name)
+                      ? "已另存"
+                      : item.resolution === "overwritten"
+                        ? "已覆盖"
+                        : "已上传";
+
+                  return (
+                    <span
+                      key={item.id}
+                      data-testid="pending-attachment-item"
+                      data-status={item.status}
+                      title={
+                        item.uploadedFilename &&
+                        item.uploadedFilename !== item.file.name
+                          ? `${item.file.name} → ${item.uploadedFilename}`
+                          : displayName
+                      }
+                      className={cn(
+                        "inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-xs",
+                        isUploaded
+                          ? "border-emerald-500/35 bg-emerald-500/10 text-foreground"
+                          : isItemUploading
+                            ? "border-brand/40 bg-brand/5 text-foreground"
+                            : "border-border bg-background"
+                      )}
                     >
-                      <X className="size-3" />
-                    </button>
-                  </span>
-                ))}
+                      {isItemUploading ? (
+                        <Loader2 className="size-3.5 animate-spin text-brand" />
+                      ) : isUploaded ? (
+                        <CheckCircle2 className="size-3.5 text-emerald-500" />
+                      ) : (
+                        <FileSpreadsheet className="size-3.5 text-brand" />
+                      )}
+                      <span className="max-w-[200px] truncate font-mono text-[11px]">
+                        {displayName}
+                      </span>
+                      {isItemUploading && (
+                        <span
+                          data-testid="attachment-status"
+                          className="text-[10px] text-muted-foreground"
+                        >
+                          上传中…
+                        </span>
+                      )}
+                      {isUploaded && (
+                        <span
+                          data-testid="attachment-status"
+                          className="text-[10px] font-medium text-emerald-600 dark:text-emerald-400"
+                        >
+                          {uploadedLabel}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        data-testid="attachment-remove"
+                        onClick={() => onRemovePendingFile(item.id)}
+                        className="text-muted-foreground hover:text-foreground"
+                        aria-label={`移除附件 ${displayName}`}
+                      >
+                        <X className="size-3" />
+                      </button>
+                    </span>
+                  );
+                })}
               </div>
             )}
 
@@ -601,14 +814,22 @@ export function ChatPane({
                     type="button"
                     size="icon"
                     onClick={onSend}
-                    disabled={
-                      session?.deletion === "pending" ||
-                      (!draft.trim() && pendingFiles.length === 0)
+                    disabled={!canSend}
+                    title={
+                      hasBlockingAttachments
+                        ? "请先处理文件冲突或移除空文件后再发送"
+                        : isUploading
+                          ? "正在上传文件…"
+                          : "发送消息"
                     }
                     className="size-8 rounded-full bg-brand text-brand-foreground hover:bg-brand/90 disabled:opacity-40"
-                    aria-label="发送消息"
+                    aria-label={isUploading ? "正在上传文件" : "发送消息"}
                   >
-                    <ArrowUp className="size-4" />
+                    {isUploading ? (
+                      <Loader2 className="size-4 animate-spin" />
+                    ) : (
+                      <ArrowUp className="size-4" />
+                    )}
                   </Button>
                 )}
               </div>

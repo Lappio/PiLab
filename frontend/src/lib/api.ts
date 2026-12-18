@@ -145,14 +145,62 @@ export async function createBackendSession(params: {
   return resp.json();
 }
 
+export type UploadConflictPolicy = "reject" | "rename" | "overwrite";
+
+export type UploadResolution = "created" | "renamed" | "overwritten";
+
+export type UploadErrorCode = "EMPTY_FILE" | "FILE_EXISTS" | (string & {});
+
+export interface UploadSessionFileOptions {
+  workspaceDir?: string;
+  conflict?: UploadConflictPolicy;
+  signal?: AbortSignal;
+}
+
+export interface UploadSessionFileResponse {
+  filename: string;
+  originalFilename?: string;
+  resolution?: UploadResolution;
+  size_bytes: number;
+  workspaceDir: string;
+}
+
+export class UploadFileError extends Error {
+  readonly status: number;
+  readonly code?: UploadErrorCode;
+  readonly filename?: string;
+  readonly suggestedFilename?: string;
+
+  constructor(params: {
+    message: string;
+    status: number;
+    code?: UploadErrorCode;
+    filename?: string;
+    suggestedFilename?: string;
+  }) {
+    super(params.message);
+    this.name = "UploadFileError";
+    this.status = params.status;
+    this.code = params.code;
+    this.filename = params.filename;
+    this.suggestedFilename = params.suggestedFilename;
+  }
+}
+
 export async function uploadSessionFile(
   sessionId: string,
   file: File,
-  workspaceDir?: string,
-  signal?: AbortSignal
-): Promise<{ filename: string; size_bytes: number; workspaceDir: string }> {
+  workspaceDirOrOptions?: string | UploadSessionFileOptions,
+  signalArg?: AbortSignal
+): Promise<UploadSessionFileResponse> {
+  const options: UploadSessionFileOptions =
+    typeof workspaceDirOrOptions === "string" || workspaceDirOrOptions === undefined
+      ? { workspaceDir: workspaceDirOrOptions, signal: signalArg }
+      : { ...workspaceDirOrOptions, signal: workspaceDirOrOptions.signal ?? signalArg };
+
   const qs = new URLSearchParams({ filename: file.name });
-  if (workspaceDir) qs.set("workspaceDir", workspaceDir);
+  if (options.workspaceDir) qs.set("workspaceDir", options.workspaceDir);
+  if (options.conflict) qs.set("conflict", options.conflict);
 
   const resp = await fetch(
     `${BACKEND_URL}/api/sessions/${encodeURIComponent(sessionId)}/upload?${qs.toString()}`,
@@ -160,13 +208,52 @@ export async function uploadSessionFile(
       method: "POST",
       headers: { "Content-Type": "application/octet-stream" },
       body: await file.arrayBuffer(),
-      signal,
+      signal: options.signal,
     }
   );
   if (!resp.ok) {
-    throw new Error(`上传文件失败 (${resp.status}): ${await resp.text()}`);
+    const errText = await resp.text().catch(() => "");
+    let parsed: {
+      error?: unknown;
+      code?: unknown;
+      filename?: unknown;
+      suggestedFilename?: unknown;
+    } | null = null;
+    try {
+      parsed = JSON.parse(errText) as {
+        error?: unknown;
+        code?: unknown;
+        filename?: unknown;
+        suggestedFilename?: unknown;
+      };
+    } catch {
+      parsed = null;
+    }
+
+    const message =
+      (parsed && typeof parsed.error === "string" && parsed.error) ||
+      errText ||
+      `上传文件失败 (${resp.status})`;
+    const code =
+      parsed && typeof parsed.code === "string" ? parsed.code : undefined;
+    const filename =
+      parsed && typeof parsed.filename === "string"
+        ? parsed.filename
+        : file.name;
+    const suggestedFilename =
+      parsed && typeof parsed.suggestedFilename === "string"
+        ? parsed.suggestedFilename
+        : undefined;
+
+    throw new UploadFileError({
+      message,
+      status: resp.status,
+      code,
+      filename,
+      suggestedFilename,
+    });
   }
-  return resp.json();
+  return (await resp.json()) as UploadSessionFileResponse;
 }
 
 export async function fetchSessionState(

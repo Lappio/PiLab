@@ -30,7 +30,20 @@ import {
   saveProviderConfig,
   streamSessionChat,
   uploadSessionFile,
+  type UploadConflictPolicy,
 } from "@/lib/api";
+import {
+  buildSendMessagePayload,
+  createPendingAttachments,
+  EMPTY_FILE_ERROR_MESSAGE,
+  getDisplayAttachmentName,
+  hasBlockingPendingAttachments,
+  isAttachmentUploadedForSession,
+  isEmptyFileAttachment,
+  uploadPendingAttachmentsForSend,
+  uploadSinglePendingAttachment,
+  type PendingAttachment,
+} from "@/lib/pending-uploads";
 import type {
   ArtifactRecord,
   BackendHealth,
@@ -362,12 +375,23 @@ export function PiLabWorkspace() {
   const [modelsLoading, setModelsLoading] = useState(false);
 
   const [draft, setDraft] = useState("");
-  const [pendingFiles, setPendingFiles] = useState<File[]>([]);
+  const [pendingFiles, setPendingFiles] = useState<PendingAttachment[]>([]);
+  const pendingFilesRef = useRef<PendingAttachment[]>(pendingFiles);
+  const uploadControllersRef = useRef(new Map<string, AbortController>());
+  const sendUploadControllerRef = useRef<{
+    sessionId: string;
+    controller: AbortController;
+    fileIds: Set<string>;
+  } | null>(null);
   const streams = useRef(new Map<string, AbortController>());
   const creatingSessionRef = useRef(false);
   const pickingProjectRef = useRef(false);
   const sessionsRef = useRef<SessionRecord[]>(sessions);
   const activeSessionIdRef = useRef<string | null>(activeSessionId);
+
+  useEffect(() => {
+    pendingFilesRef.current = pendingFiles;
+  }, [pendingFiles]);
 
   useEffect(() => {
     sessionsRef.current = sessions;
@@ -656,6 +680,23 @@ export function PiLabWorkspace() {
     [updateSession]
   );
 
+  const abortAllPendingUploads = useCallback(() => {
+    for (const ctrl of uploadControllersRef.current.values()) {
+      ctrl.abort();
+    }
+    uploadControllersRef.current.clear();
+    if (sendUploadControllerRef.current) {
+      sendUploadControllerRef.current.controller.abort();
+      sendUploadControllerRef.current = null;
+    }
+  }, []);
+
+  const resetPendingUploads = useCallback(() => {
+    abortAllPendingUploads();
+    pendingFilesRef.current = [];
+    setPendingFiles([]);
+  }, [abortAllPendingUploads]);
+
   const createNewSession = useCallback(
     async (explicitWorkspaceDir?: string) => {
       const id = `web_${Date.now()}`;
@@ -697,22 +738,121 @@ export function PiLabWorkspace() {
         agentFiles: [],
       };
 
-      setSessions((prev) => [newSession, ...prev]);
+      resetPendingUploads();
+      setSessions((prev) => {
+        const next = [newSession, ...prev];
+        sessionsRef.current = next;
+        return next;
+      });
+      activeSessionIdRef.current = id;
       setActiveSessionId(id);
       setSelectedFile(null);
       setInspectorOpen(false);
+    },
+    [defaultMode, resetPendingUploads]
+  );
+
+  const updatePendingAttachment = useCallback(
+    (id: string, updater: (prev: PendingAttachment) => PendingAttachment) => {
+      setPendingFiles((prev) => {
+        const next = prev.map((item) => (item.id === id ? updater(item) : item));
+        pendingFilesRef.current = next;
+        return next;
+      });
+    },
+    []
+  );
+
+  const handleAddFiles = useCallback((files: File[]) => {
+    if (files.length === 0) return;
+    const additions = createPendingAttachments(files);
+    setPendingFiles((prev) => {
+      const next = [...prev, ...additions];
+      pendingFilesRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const handleRemovePendingFile = useCallback((id: string) => {
+    uploadControllersRef.current.get(id)?.abort();
+    uploadControllersRef.current.delete(id);
+    if (sendUploadControllerRef.current?.fileIds.has(id)) {
+      sendUploadControllerRef.current.controller.abort();
+      sendUploadControllerRef.current = null;
+    }
+    setPendingFiles((prev) => {
+      const next = prev.filter((item) => item.id !== id);
+      pendingFilesRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const ensureTargetSession = useCallback(
+    async (titleHint?: string): Promise<SessionRecord | null> => {
+      const existing =
+        sessionsRef.current.find((s) => s.id === activeSessionIdRef.current) ??
+        null;
+      if (existing) {
+        return existing;
+      }
+      if (creatingSessionRef.current) {
+        return null;
+      }
+
+      creatingSessionRef.current = true;
+      try {
+        const id = `web_${Date.now()}`;
+        let resolvedDir = `workspace/${id}`;
+        try {
+          const { provider, model } = selectedModelRef.current;
+          const created = await createBackendSession({
+            sessionId: id,
+            ...(provider && model ? { provider, model } : {}),
+            ...capabilities(defaultMode),
+          });
+          resolvedDir = created.workspaceDir;
+        } catch {
+          // Fallback when backend isn't started yet
+        }
+        const createdSession: SessionRecord = {
+          id,
+          title: titleHint?.trim().slice(0, 18) || "新分析任务",
+          workspaceDir: resolvedDir,
+          workspaceName: "临时会话",
+          mode: defaultMode,
+          updatedAt: nowTimeStr(),
+          messages: [],
+          plan: null,
+          artifacts: [],
+          experiments: [],
+          metrics: null,
+          reportMarkdown: null,
+          agentFiles: [],
+        };
+        setSessions((prev) => {
+          const next = [createdSession, ...prev];
+          sessionsRef.current = next;
+          return next;
+        });
+        activeSessionIdRef.current = id;
+        setActiveSessionId(id);
+        return createdSession;
+      } finally {
+        creatingSessionRef.current = false;
+      }
     },
     [defaultMode]
   );
 
   const handleNewChat = useCallback(() => {
+    resetPendingUploads();
     setActiveSessionId(null);
+    activeSessionIdRef.current = null;
     setSelectedFile(null);
     setDraft("");
-    setPendingFiles([]);
     setInspectorOpen(false);
     setNewChatCounter((c) => c + 1);
-  }, []);
+  }, [resetPendingUploads]);
 
   const handleNewProject = useCallback(async () => {
     if (pickingProjectRef.current) return;
@@ -774,17 +914,88 @@ export function PiLabWorkspace() {
         remaining.find((s) => s.deletion !== "pending")?.id ?? null;
       setSessions((prev) => prev.filter((s) => s.id !== sessionId));
       if (activeSessionIdRef.current === sessionId) {
+        resetPendingUploads();
         setActiveSessionId(nextActive);
+        activeSessionIdRef.current = nextActive;
         setSelectedFile(null);
         setInspectorOpen(false);
       }
     },
-    [updateSession]
+    [resetPendingUploads, updateSession]
+  );
+
+  const retryPendingFile = useCallback(
+    async (id: string, conflictOverride?: UploadConflictPolicy) => {
+      const current = pendingFilesRef.current.find((item) => item.id === id);
+      if (!current || current.status === "uploading") return;
+
+      if (isEmptyFileAttachment(current)) {
+        updatePendingAttachment(id, (prev) => ({
+          ...prev,
+          status: "error",
+          errorCode: "EMPTY_FILE",
+          errorMessage: EMPTY_FILE_ERROR_MESSAGE,
+          suggestedFilename: undefined,
+        }));
+        return;
+      }
+
+      const existingSession =
+        sessionsRef.current.find((s) => s.id === activeSessionIdRef.current) ??
+        null;
+      if (
+        existingSession &&
+        (existingSession.deletion === "pending" ||
+          streams.current.has(existingSession.id))
+      ) {
+        return;
+      }
+
+      const targetSession = await ensureTargetSession(draft);
+      if (!targetSession) return;
+
+      const controller = new AbortController();
+      uploadControllersRef.current.set(id, controller);
+      const effectiveWorkspaceDir = targetSession.workspaceDir.startsWith(
+        "workspace/"
+      )
+        ? undefined
+        : targetSession.workspaceDir;
+      try {
+        const res = await uploadSinglePendingAttachment({
+          item: current,
+          sessionId: targetSession.id,
+          workspaceDir: effectiveWorkspaceDir,
+          conflict: conflictOverride,
+          signal: controller.signal,
+          uploader: uploadSessionFile,
+          onUpdate: updatePendingAttachment,
+        });
+        if (res.ok && !controller.signal.aborted) {
+          void refreshSessionWorkspaceState(
+            targetSession.id,
+            effectiveWorkspaceDir
+          );
+        }
+      } finally {
+        if (uploadControllersRef.current.get(id) === controller) {
+          uploadControllersRef.current.delete(id);
+        }
+      }
+    },
+    [
+      draft,
+      ensureTargetSession,
+      refreshSessionWorkspaceState,
+      updatePendingAttachment,
+    ]
   );
 
   const handleSend = useCallback(async () => {
+    const filesSnapshot = [...pendingFilesRef.current];
     if (
       creatingSessionRef.current ||
+      filesSnapshot.some((item) => item.status === "uploading") ||
       (activeSession &&
         (activeSession.deletion === "pending" ||
           streams.current.has(activeSession.id)))
@@ -792,91 +1003,114 @@ export function PiLabWorkspace() {
       return;
     }
     const trimmed = draft.trim();
-    if (!trimmed && pendingFiles.length === 0) return;
+    if (!trimmed && filesSnapshot.length === 0) return;
 
-    // If no session exists yet, spin up a live session seamlessly
-    let targetSession = activeSession;
-    const controller = new AbortController();
-    if (!targetSession) {
-      creatingSessionRef.current = true;
-      try {
-        const id = `web_${Date.now()}`;
-        let resolvedDir = `workspace/${id}`;
-        try {
-          const { provider, model } = selectedModelRef.current;
-          const created = await createBackendSession({
-            sessionId: id,
-            ...(provider && model ? { provider, model } : {}),
-            ...capabilities(defaultMode),
-          });
-          resolvedDir = created.workspaceDir;
-        } catch {
-          // Fallback when backend isn't started yet
-        }
-        const createdSession: SessionRecord = {
-          id,
-          title: trimmed.slice(0, 18) || "新分析任务",
-          workspaceDir: resolvedDir,
-          workspaceName: "临时会话",
-          mode: defaultMode,
-          updatedAt: nowTimeStr(),
-          messages: [],
-          plan: null,
-          artifacts: [],
-          experiments: [],
-          metrics: null,
-          reportMarkdown: null,
-          agentFiles: [],
-        };
-        targetSession = createdSession;
-        streams.current.set(id, controller);
-        setSessions((prev) => [createdSession, ...prev]);
-        setActiveSessionId(id);
-      } finally {
-        creatingSessionRef.current = false;
-      }
-    } else {
-      streams.current.set(targetSession.id, controller);
+    // Never send while unresolved duplicate conflicts or 0-byte empty files exist.
+    if (hasBlockingPendingAttachments(filesSnapshot)) {
+      return;
     }
 
-    const sid = targetSession.id;
-    const filesToUpload = [...pendingFiles];
-    setDraft("");
-    setPendingFiles([]);
+    // If no session exists yet, spin up a live session seamlessly and keep it active
+    // so any subsequent per-file retry uploads into the exact same session workspace.
+    const targetSession = await ensureTargetSession(trimmed);
+    if (!targetSession) return;
 
-    // 1. Upload attached CSV/Excel files first
-    const uploadedNames: string[] = [];
-    for (const file of filesToUpload) {
+    const sid = targetSession.id;
+    const controller = new AbortController();
+    streams.current.set(sid, controller);
+
+    const effectiveWorkspaceDir = targetSession.workspaceDir.startsWith(
+      "workspace/"
+    )
+      ? undefined
+      : targetSession.workspaceDir;
+
+    // 1. Upload attached CSV/Excel files first without clearing draft or pendingFiles.
+    let uploadedNames: string[] = [];
+    let uploadedIds: string[] = [];
+    if (filesSnapshot.length > 0) {
+      const snapshotIds = new Set(filesSnapshot.map((item) => item.id));
+      sendUploadControllerRef.current = {
+        sessionId: sid,
+        controller,
+        fileIds: snapshotIds,
+      };
+      let uploadResult;
       try {
-        const res = await uploadSessionFile(
-          sid,
-          file,
-          targetSession.workspaceDir.startsWith("workspace/")
-            ? undefined
-            : targetSession.workspaceDir,
-          controller.signal
-        );
-        uploadedNames.push(res.filename);
-      } catch {
-        uploadedNames.push(file.name);
+        uploadResult = await uploadPendingAttachmentsForSend({
+          items: filesSnapshot,
+          sessionId: sid,
+          workspaceDir: effectiveWorkspaceDir,
+          signal: controller.signal,
+          uploader: uploadSessionFile,
+          onUpdate: updatePendingAttachment,
+        });
+      } finally {
+        if (sendUploadControllerRef.current?.controller === controller) {
+          sendUploadControllerRef.current = null;
+        }
       }
-      // A deletion during upload must not start a new chat after DELETE completes.
-      if (controller.signal.aborted) {
+
+      if (
+        !uploadResult.ok ||
+        uploadResult.aborted ||
+        controller.signal.aborted ||
+        activeSessionIdRef.current !== sid
+      ) {
         if (streams.current.get(sid) === controller) streams.current.delete(sid);
         return;
       }
+
+      // Re-verify against current pending list in case user removed or added attachments mid-upload.
+      const latestPending = pendingFilesRef.current;
+      const latestIds = new Set(latestPending.map((item) => item.id));
+      const snapshotIntact = filesSnapshot.every((item) =>
+        latestIds.has(item.id)
+      );
+      if (
+        !snapshotIntact ||
+        latestPending.length === 0 ||
+        latestPending.some(
+          (item) => !isAttachmentUploadedForSession(item, sid)
+        )
+      ) {
+        if (streams.current.get(sid) === controller) streams.current.delete(sid);
+        return;
+      }
+
+      uploadedNames = latestPending.map(getDisplayAttachmentName);
+      uploadedIds = latestPending.map((item) => item.id);
+
+      if (!trimmed && uploadedNames.length === 0) {
+        if (streams.current.get(sid) === controller) streams.current.delete(sid);
+        return;
+      }
+    } else if (activeSessionIdRef.current !== sid) {
+      if (streams.current.get(sid) === controller) streams.current.delete(sid);
+      return;
     }
 
-    const finalPrompt =
-      uploadedNames.length > 0
-        ? `Uploaded dataset file(s) in workspace: ${uploadedNames.join(", ")}.\n\n${trimmed || "请先概览数据集并制定完整数据科学分析计划。"}`
-        : trimmed;
+    // Only clear draft and uploaded attachments after all uploads have succeeded.
+    setDraft("");
+    if (uploadedIds.length > 0) {
+      const uploadedIdSet = new Set(uploadedIds);
+      setPendingFiles((prev) => {
+        const next = prev.filter((item) => !uploadedIdSet.has(item.id));
+        pendingFilesRef.current = next;
+        return next;
+      });
+    }
+
+    const { finalPrompt, userContent, attachments } = buildSendMessagePayload(
+      trimmed,
+      uploadedNames
+    );
 
     const userMsg: ChatMessage = {
       id: `u_${Date.now()}`,
       role: "user",
-      content: trimmed || `已上传数据集：${uploadedNames.join(", ")}`,
-      attachments: uploadedNames.length > 0 ? uploadedNames : undefined,
+      content: userContent,
+      attachments,
       createdAt: nowTimeStr(),
     };
 
@@ -1125,18 +1359,19 @@ export function PiLabWorkspace() {
     }
   }, [
     activeSession,
-    defaultMode,
     draft,
-    pendingFiles,
+    ensureTargetSession,
     refreshSessionWorkspaceState,
+    updatePendingAttachment,
     updateSession,
   ]);
 
   const handleStop = useCallback(() => {
+    abortAllPendingUploads();
     if (activeSession) {
       streams.current.get(activeSession.id)?.abort();
     }
-  }, [activeSession]);
+  }, [abortAllPendingUploads, activeSession]);
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-background text-foreground">
@@ -1149,6 +1384,10 @@ export function PiLabWorkspace() {
           defaultMode={defaultMode}
           health={health}
           onSelectSession={(id) => {
+            if (id !== activeSessionIdRef.current) {
+              resetPendingUploads();
+            }
+            activeSessionIdRef.current = id;
             setActiveSessionId(id);
             setSelectedFile(null);
             setInspectorOpen(false);
@@ -1191,18 +1430,18 @@ export function PiLabWorkspace() {
               isStreaming={Boolean(
                 activeSession?.messages.some((m) => m.isStreaming)
               )}
+              isUploading={pendingFiles.some(
+                (item) => item.status === "uploading"
+              )}
               sidebarCollapsed={sidebarCollapsed}
               inspectorOpen={inspectorOpen}
               greetingSeed={newChatCounter}
               pendingFiles={pendingFiles}
               draft={draft}
               onDraftChange={setDraft}
-              onAddFiles={(files) =>
-                setPendingFiles((prev) => [...prev, ...files])
-              }
-              onRemovePendingFile={(idx) =>
-                setPendingFiles((prev) => prev.filter((_, i) => i !== idx))
-              }
+              onAddFiles={handleAddFiles}
+              onRemovePendingFile={handleRemovePendingFile}
+              onRetryPendingFile={retryPendingFile}
               onSend={handleSend}
               onStop={handleStop}
               onSelectModel={handleSelectModel}
